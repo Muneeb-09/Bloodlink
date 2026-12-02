@@ -1,0 +1,65 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // True if the logged-in user is a member of the given group.
+    function isMember(groupId) {
+      return signedIn() &&
+        request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds;
+    }
+
+    // Each user can only read and write their own profile.
+    match /users/{userId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+    }
+
+    // Invite codes: a logged-in user can look up ONE code, but cannot list them.
+    // A code can only be created for a group the user owns.
+    match /invites/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() &&
+        getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId)).data.ownerId == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /groups/{groupId} {
+      // Only members can see a group.
+      allow read: if signedIn() && request.auth.uid in resource.data.memberIds;
+
+      // Anyone logged in can create a group they own.
+      allow create: if signedIn() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.auth.uid in request.resource.data.memberIds;
+
+      allow update: if signedIn() && (
+        // A member changes the group (name, waiting days) or leaves it.
+        (request.auth.uid in resource.data.memberIds &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['name', 'waitingDays', 'memberIds', 'members']))
+        ||
+        // A new person joins using a valid invite code.
+        (!(request.auth.uid in resource.data.memberIds) &&
+          request.auth.uid in request.resource.data.memberIds &&
+          request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1 &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['memberIds', 'members', 'joinCode']) &&
+          get(/databases/$(database)/documents/invites/$(request.resource.data.joinCode)).data.groupId == groupId)
+      );
+
+      allow delete: if signedIn() && resource.data.ownerId == request.auth.uid;
+
+      // Used in the next step (donors and requests of a group).
+      match /donors/{donorId} {
+        allow read, write: if isMember(groupId);
+      }
+      match /requests/{requestId} {
+        allow read, write: if isMember(groupId);
+      }
+    }
+  }
+}
